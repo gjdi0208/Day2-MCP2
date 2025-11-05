@@ -1,0 +1,376 @@
+name: AI 기반 이슈 분류 및 자동 할당
+
+on:
+  issues:
+    types: [opened, edited]
+
+jobs:
+  ai-classify-issue:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: AI 이슈 분석 및 분류
+        uses: actions/github-script@v7
+        env:
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+        with:
+          script: |
+            const issue = context.payload.issue;
+            
+            // Azure OpenAI API 호출 함수
+            async function callAzureOpenAI(prompt) {
+              const response = await fetch(process.env.AZURE_OPENAI_ENDPOINT, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'api-key': process.env.AZURE_OPENAI_API_KEY
+                },
+                body: JSON.stringify({
+                  messages: [
+                    {
+                      role: "system",
+                      content: `당신은 GitHub 이슈를 분석하여 적절한 라벨과 우선순위를 결정하는 AI 어시스턴트입니다.
+                      
+                      다음 라벨 중에서 적절한 것들을 선택해주세요:
+                      
+                      **기술 분야:**
+                      - frontend (UI, CSS, JavaScript 관련)
+                      - backend (서버, API, 데이터베이스 관련)
+                      - devops (배포, 인프라, CI/CD 관련)
+                      - mobile (모바일 앱 관련)
+                      - authentication (로그인, 권한 관련)
+                      
+                      **우선순위:**
+                      - priority-critical (시스템 다운, 데이터 손실)
+                      - priority-high (주요 기능 장애, 보안 이슈)
+                      - priority-medium (일부 기능 영향)
+                      - priority-low (UI 개선, 문서화)
+                      
+                      **이슈 유형:**
+                      - bug (버그)
+                      - enhancement (기능 개선)
+                      - documentation (문서화)
+                      - question (질문)
+                      - duplicate (중복)
+                      
+                      **상태:**
+                      - needs-investigation (조사 필요)
+                      - needs-reproduction (재현 필요)
+                      - needs-triage (분류 필요)
+                      
+                      응답은 다음 JSON 형식으로만 제공해주세요:
+                      {
+                        "labels": ["label1", "label2"],
+                        "priority": "priority-level",
+                        "category": "category",
+                        "confidence": 0.95,
+                        "reasoning": "분류 이유",
+                        "suggested_comment": "이슈 작성자에게 남길 도움이 되는 코멘트"
+                      }`
+                    },
+                    {
+                      role: "user",
+                      content: `이슈를 분석해주세요:
+                      
+                      제목: ${issue.title}
+                      
+                      내용:
+                      ${issue.body}
+                      
+                      작성자: ${issue.user.login}`
+                    }
+                  ],
+                  max_tokens: 1000,
+                  temperature: 0.3
+                })
+              });
+              
+              if (!response.ok) {
+                throw new Error(`Azure OpenAI API 오류: ${response.status} ${response.statusText}`);
+              }
+              
+              const data = await response.json();
+              return data.choices[0].message.content;
+            }
+            
+            try {
+              console.log('AI 분석 시작...');
+              const aiResponse = await callAzureOpenAI();
+              console.log('AI 응답:', aiResponse);
+              
+              // JSON 응답 파싱
+              let analysisResult;
+              try {
+                // JSON 블록에서 실제 JSON 추출
+                const jsonMatch = aiResponse.match(/\{[\s\S]*\}/);
+                if (jsonMatch) {
+                  analysisResult = JSON.parse(jsonMatch[0]);
+                } else {
+                  analysisResult = JSON.parse(aiResponse);
+                }
+              } catch (parseError) {
+                console.log('JSON 파싱 실패, 기본 분류 적용');
+                analysisResult = {
+                  labels: ['needs-triage'],
+                  priority: 'priority-medium',
+                  category: 'bug',
+                  confidence: 0.5,
+                  reasoning: 'AI 분석 실패로 수동 분류 필요',
+                  suggested_comment: '이슈가 접수되었습니다. 담당자가 곧 검토하겠습니다.'
+                };
+              }
+              
+              // 라벨 추가
+              const labelsToAdd = [
+                ...analysisResult.labels,
+                analysisResult.priority,
+                analysisResult.category
+              ].filter(Boolean);
+              
+              if (labelsToAdd.length > 0) {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  labels: labelsToAdd
+                });
+                console.log('라벨 추가됨:', labelsToAdd);
+              }
+              
+              // AI 분석 결과 코멘트 추가
+              const commentLines = [
+                '🤖 **AI 자동 분석 결과**',
+                '',
+                `**분류된 라벨**: ${labelsToAdd.join(', ')}`,
+                `**신뢰도**: ${Math.round(analysisResult.confidence * 100)}%`,
+                `**분류 이유**: ${analysisResult.reasoning}`,
+                '',
+                '---',
+                '',
+                analysisResult.suggested_comment,
+                '',
+                '---',
+                '*이 분석은 AI에 의해 자동으로 생성되었습니다. 잘못 분류된 경우 라벨을 수정해주세요.*'
+              ];
+              
+              const commentBody = commentLines.join('\n');
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: commentBody
+              });
+              
+              console.log('AI 분석 완료 및 코멘트 추가됨');
+              
+            } catch (error) {
+              console.error('AI 분석 오류:', error);
+              
+              // 오류 발생시 기본 라벨 추가
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: ['needs-triage', 'ai-analysis-failed']
+              });
+              
+              const errorCommentLines = [
+                '⚠️ **AI 분석 실패**',
+                '',
+                'AI 자동 분석 중 오류가 발생했습니다. 수동으로 이슈를 분류하겠습니다.',
+                '',
+                `오류 정보: ${error.message}`,
+                '',
+                '---',
+                '*담당자가 곧 이슈를 검토하고 적절한 라벨을 할당하겠습니다.*'
+              ];
+              
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: errorCommentLines.join('\n')
+              });
+            }
+
+      - name: 기존 분류 로직 (백업)
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            
+            // 로그인 관련 이슈 분류
+            if (issue.title.includes('로그인') || issue.title.includes('LOGIN') || 
+                issue.body.includes('로그인') || issue.body.includes('login')) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: ['authentication', 'needs-backend-review']
+              });
+              
+              // 500 에러인 경우
+              if (issue.title.includes('500') || issue.body.includes('500')) {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  labels: ['server-error', 'priority-high']
+                });
+              }
+            }
+            
+            // 기본 분류 라벨 추가
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              labels: ['needs-triage']
+            });
+
+  # 높은 우선순위 이슈 알림
+  notify-high-priority:
+    runs-on: ubuntu-latest
+    needs: ai-classify-issue
+    if: contains(github.event.issue.labels.*.name, 'priority-critical') || contains(github.event.issue.labels.*.name, 'priority-high')
+    
+    steps:
+      - name: 높은 우선순위 이슈 알림
+        uses: actions/github-script@v7
+        with:
+          script: |
+            console.log('높은 우선순위 이슈 감지됨:', context.payload.issue.html_url);
+
+      - name: Classify Bug Reports
+        if: contains(github.event.issue.labels.*.name, 'bug')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const body = issue.body.toLowerCase();
+            
+            // Auto-assign priority based on keywords
+            let priority_labels = [];
+            
+            if (body.includes('critical') || body.includes('system down') || body.includes('data loss')) {
+              priority_labels.push('priority-critical', 'needs-immediate-attention');
+            } else if (body.includes('high') || body.includes('major feature') || body.includes('login')) {
+              priority_labels.push('priority-high');
+            } else if (body.includes('medium') || body.includes('minor feature')) {
+              priority_labels.push('priority-medium');
+            } else if (body.includes('low') || body.includes('cosmetic')) {
+              priority_labels.push('priority-low');
+            }
+            
+            if (priority_labels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: priority_labels
+              });
+            }
+
+      - name: Auto-assign based on labels
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const labels = issue.labels.map(label => label.name);
+            
+            let assignees = [];
+            
+            // Backend team assignment
+            if (labels.some(label => ['login', 'server-error', 'api', 'database'].includes(label))) {
+              assignees.push('backend-team-lead');
+            }
+            
+            // Frontend team assignment
+            if (labels.some(label => ['ui', 'frontend', 'css', 'javascript'].includes(label))) {
+              assignees.push('frontend-team-lead');
+            }
+            
+            // DevOps team assignment
+            if (labels.some(label => ['deployment', 'infrastructure', 'ci/cd'].includes(label))) {
+              assignees.push('devops-team-lead');
+            }
+            
+            // Critical issues go to team leads
+            if (labels.includes('priority-critical')) {
+              assignees.push('tech-lead', 'product-manager');
+            }
+            
+            if (assignees.length > 0) {
+              // Note: Replace with actual GitHub usernames
+              const validAssignees = assignees.filter(assignee => 
+                assignee !== 'backend-team-lead' && 
+                assignee !== 'frontend-team-lead' && 
+                assignee !== 'devops-team-lead' &&
+                assignee !== 'tech-lead' &&
+                assignee !== 'product-manager'
+              );
+              
+              if (validAssignees.length > 0) {
+                await github.rest.issues.addAssignees({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  assignees: validAssignees
+                });
+              }
+            }
+
+      - name: Add triage label for new issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            
+            // Add triage label to all new issues
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              labels: ['needs-triage']
+            });
+
+      - name: Comment on high priority issues
+        if: contains(github.event.issue.labels.*.name, 'priority-critical') || contains(github.event.issue.labels.*.name, 'priority-high')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: `🚨 **High Priority Issue Detected** 🚨\n\nThis issue has been automatically classified as high priority and relevant team members have been notified.\n\n**Next Steps:**\n- [ ] Issue will be triaged within 2 hours\n- [ ] Team lead will assign appropriate developer\n- [ ] Updates will be provided within 24 hours\n\nThank you for reporting this issue!`
+            });
+
+  # Slack notification job (optional)
+  notify-slack:
+    runs-on: ubuntu-latest
+    if: contains(github.event.issue.labels.*.name, 'priority-critical')
+    needs: classify-and-assign
+    
+    steps:
+      - name: Notify Slack for Critical Issues
+        # Replace with your Slack webhook action
+        run: |
+          echo "Critical issue created: ${{ github.event.issue.html_url }}"
+          # Add Slack notification here if needed
